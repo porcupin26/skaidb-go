@@ -338,7 +338,9 @@ returns, so it is only useful on a `*sql.Conn`. A write whose wait fell
 short fails with `skaidb: cluster error: search wait not met: the write is
 applied, but …`: the write stands, only not yet searchable on enough
 members — run again only a statement that is safe to repeat. A write to a
-table with no search index does not wait.
+table with no search index does not wait. It has no effect inside a transaction: neither the transaction's writes nor its `COMMIT` wait. Turn it on only once
+every member of the cluster runs a skaidb release that knows `SET SEARCH
+WAIT`: a member of an earlier release refuses it.
 
 ### `Subscribe` and `Event`
 
