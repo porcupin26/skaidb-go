@@ -59,10 +59,11 @@ func main() {
 	}
 	must(conn.ExecContext(ctx, "INSERT INTO people (id, name, age) VALUES (?, ?, ?)", 4, "Grace", 85))
 	var found int
-	if err := conn.QueryRowContext(ctx, "SELECT id FROM people WHERE MATCH(name, 'grace')").Scan(&found); err != nil {
+	if err := conn.QueryRowContext(ctx, "SELECT count(*) FROM people WHERE MATCH(name, 'grace')").Scan(&found); err != nil {
 		log.Fatal(err)
 	}
-	fmt.Printf("searchable at once: %d\n", found)
+	// One row: the insert answered once it was searchable.
+	fmt.Printf("rows matching 'grace' right after the insert: %d\n", found)
 	conn.Close() // the driver clears the search wait before the next borrower
 
 	must(db.Exec("DROP TABLE people"))
