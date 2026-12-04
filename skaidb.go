@@ -378,9 +378,9 @@ type conn struct {
 	home, database string
 	// Session settings a statement on this connection left in force, as far
 	// as the driver can tell (see note): a SET CONSISTENCY override, a SET
-	// SCAN BUDGET. A pool's connection has neither, so ResetSession clears
-	// them before the next borrower gets it.
-	consistencyOverride, scanBudget bool
+	// SCAN BUDGET, a SET SEARCH WAIT ON. A pool's connection has none, so
+	// ResetSession clears them before the next borrower gets it.
+	consistencyOverride, scanBudget, searchWait bool
 	// A transaction is open on the session, as far as the driver can tell: a
 	// statement that begins with BEGIN was accepted and no COMMIT or
 	// ROLLBACK has been answered since (see note). The pool has no use for
@@ -419,14 +419,15 @@ func (c *conn) IsValid() bool {
 // borrower that sent it — on a *sql.Conn it held, or through the *sql.DB —
 // left this connection, and no other, changed, and the next borrower's
 // statements would run in a database the pool was not opened on, at a
-// consistency they did not ask for, or under a scan budget that refuses
-// them. So what the borrower changed is undone first, and only that — a
+// consistency they did not ask for, under a scan budget that refuses them,
+// or with every write waiting until it is searchable. So what the borrower changed is undone first, and only that — a
 // borrower that changed nothing costs no round trip:
 //
 //   - the pool's database is entered again: the DSN's, or `default` when the
 //     DSN names none, which is where every other connection of such a pool
 //     is and where the one dialled after a restart will be;
 //   - a scan budget is cleared (SET SCAN BUDGET DEFAULT);
+//   - a search wait is cleared (SET SEARCH WAIT DEFAULT);
 //   - a consistency override is cleared (SET CONSISTENCY DEFAULT; a server
 //     before 0.349 does not have it).
 //
@@ -447,6 +448,9 @@ func (c *conn) ResetSession(ctx context.Context) error {
 	}
 	if c.scanBudget {
 		back = append(back, "SET SCAN BUDGET DEFAULT")
+	}
+	if c.searchWait {
+		back = append(back, "SET SEARCH WAIT DEFAULT")
 	}
 	if c.consistencyOverride {
 		back = append(back, "SET CONSISTENCY DEFAULT")
@@ -513,6 +517,10 @@ func (c *conn) note(kind sessionKind, database string, ok bool) {
 		c.scanBudget = true
 	case scanBudgetCleared:
 		c.scanBudget = false
+	case searchWaitSet:
+		c.searchWait = true
+	case searchWaitCleared:
+		c.searchWait = false
 	case transactionBegin:
 		c.inTx = true
 	}
@@ -566,6 +574,8 @@ const (
 	consistencyCleared                     // SET CONSISTENCY DEFAULT
 	scanBudgetSet                          // SET SCAN BUDGET ROWS <n> … | BYTES <n> …
 	scanBudgetCleared                      // SET SCAN BUDGET DEFAULT
+	searchWaitSet                          // SET SEARCH WAIT ON
+	searchWaitCleared                      // SET SEARCH WAIT OFF | DEFAULT
 	transactionBegin                       // BEGIN …
 	transactionCommit                      // COMMIT [TRANSACTION]
 	transactionRollback                    // ROLLBACK [TRANSACTION]
@@ -577,6 +587,8 @@ const (
 //   - a statement whose first words are SET CONSISTENCY or SET SCAN BUDGET,
 //     which clears the setting when the next word is DEFAULT and sets one
 //     otherwise;
+//   - a statement whose first words are SET SEARCH WAIT, which sets the
+//     wait when the next word is ON and clears it otherwise (OFF, DEFAULT);
 //   - a statement whose first word is BEGIN — BEGIN, BEGIN TRANSACTION,
 //     BEGIN ATOMIC … — which opens a transaction;
 //   - exactly COMMIT [TRANSACTION] or ROLLBACK [TRANSACTION], behind one
@@ -588,8 +600,9 @@ const (
 // those are read to their end — `COMMIT WORK` is a parse error to the
 // server, and leaves the transaction open. Words are read as the server's
 // lexer reads them (skipBlank, sqlWord), and the ones that are names to it,
-// not keywords — CONSISTENCY, SCAN, BUDGET, DEFAULT — may be written in
-// double quotes. Anything else is otherStatement.
+// not keywords — CONSISTENCY, SCAN, BUDGET, SEARCH, WAIT, ON, OFF,
+// DEFAULT — may be written in double quotes. Anything else is
+// otherStatement.
 func sessionStatement(sqlText string) (kind sessionKind, database string) {
 	// Every statement the server accepts comes through here; all but a
 	// handful leave at their first word.
@@ -636,6 +649,16 @@ func sessionStatement(sqlText string) (kind sessionKind, database string) {
 				return scanBudgetCleared, ""
 			case limit != "":
 				return scanBudgetSet, ""
+			}
+		case strings.EqualFold(word, "SEARCH"):
+			if word, rest = sqlName(rest); !strings.EqualFold(word, "WAIT") {
+				break
+			}
+			switch wait, _ := sqlName(rest); {
+			case strings.EqualFold(wait, "ON"):
+				return searchWaitSet, ""
+			case wait != "":
+				return searchWaitCleared, ""
 			}
 		}
 	}
@@ -1335,6 +1358,34 @@ type consistencyKey struct{}
 // level is worse than one that errors.
 func WithConsistency(ctx context.Context, level string) context.Context {
 	return context.WithValue(ctx, consistencyKey{}, level)
+}
+
+// SetSearchWait turns the session's search wait on or off on a connection
+// the caller has pinned with db.Conn. With on, the connection's INSERT,
+// UPDATE and DELETE outside a transaction answer only once their rows are
+// searchable — committed to the full-text search indexes on the members
+// holding them, within the statement timeout — so a search that follows
+// the write sees it. It executes SET SEARCH WAIT ON, or SET SEARCH WAIT
+// DEFAULT for off, and is the same setting as that statement sent by hand.
+//
+//	conn, _ := db.Conn(ctx)
+//	defer conn.Close()
+//	if err := skaidb.SetSearchWait(ctx, conn, true); err != nil { ... }
+//	_, err = conn.ExecContext(ctx, "INSERT INTO notes ...")
+//	rows, err := conn.QueryContext(ctx, "SELECT id FROM notes WHERE MATCH(body, '...')")
+//
+// Like any session setting it holds for as long as the *sql.Conn is kept,
+// and is cleared (SET SEARCH WAIT DEFAULT) before the connection's next
+// borrower gets it. A write whose wait fell short fails with the server's
+// "search wait not met" error: the write is applied, only not yet
+// searchable everywhere.
+func SetSearchWait(ctx context.Context, c *sql.Conn, on bool) error {
+	statement := "SET SEARCH WAIT DEFAULT"
+	if on {
+		statement = "SET SEARCH WAIT ON"
+	}
+	_, err := c.ExecContext(ctx, statement)
+	return err
 }
 
 // consistencyFor resolves the level for one statement: the context override

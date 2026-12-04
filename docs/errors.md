@@ -48,6 +48,7 @@ messages below are stable within the 1.x line.
 | Message | Cause |
 |---|---|
 | `skaidb: <server message>` | the server rejected or failed the statement: syntax, unknown table or column, constraint violation, permission, scan budget exceeded, read/write quorum unavailable… The text is the server's |
+| `skaidb: cluster error: search wait not met: the write is applied, but N of M members holding "t" confirmed it searchable within the statement timeout (K needed)` | a write on a connection with the search wait on ([`SetSearchWait`](../README.md#setsearchwait), `SET SEARCH WAIT ON`) was not searchable on enough members within the statement timeout. The write **is applied**; only a statement that is safe to repeat may be run again |
 | `skaidb: statement expects N parameters, got M` | argument count vs. the server's parse |
 | `skaidb: too many prepared statements (max 256); close some first` | the server has no room to prepare the statement on this connection. The driver's cache stays below the server's limit, so this means statements were prepared past it; the statement did not run, and is not sent as text instead |
 | `skaidb: more placeholders than parameters`, `skaidb: more parameters than placeholders` | count mismatch on the client-side text path |

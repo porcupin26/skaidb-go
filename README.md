@@ -237,7 +237,7 @@ More: [docs/dsn.md](docs/dsn.md).
 
 The package registers itself as `"skaidb"` with `database/sql` in `init`.
 Beyond the stdlib surface it exports `Version`, `WithStreaming`,
-`WithConsistency`, `Subscribe`/`Event`, the batch API (`ExecBatch`,
+`WithConsistency`, `SetSearchWait`, `Subscribe`/`Event`, the batch API (`ExecBatch`,
 `ExecBatchConn`, `BatchExecer`), the transaction helper (`Transaction`,
 `TransactionConn`, `TxOption` and its constructors,
 `ErrTransactionConflict`) and the balancing connector (`NewConnector`,
@@ -305,6 +305,40 @@ var n int
 err := db.QueryRowContext(skaidb.WithConsistency(ctx, "one"),
     "SELECT count(*) FROM users").Scan(&n)
 ```
+
+### `SetSearchWait`
+
+```go
+func SetSearchWait(ctx context.Context, c *sql.Conn, on bool) error
+```
+
+Turns the session's search wait on or off on a connection you pinned with
+`db.Conn`. With `on`, that connection's `INSERT`, `UPDATE` and `DELETE`
+outside a transaction answer only once their rows are searchable — committed
+to the full-text search indexes on the members holding them, within the
+statement timeout — so a `MATCH()`/`SEARCH()` that follows the write sees
+it. It executes `SET SEARCH WAIT ON`, or `SET SEARCH WAIT DEFAULT` for off;
+it and those statements sent by hand (`SET SEARCH WAIT OFF` included) are
+one setting.
+
+```go
+conn, err := db.Conn(ctx)
+if err != nil { return err }
+defer conn.Close()
+if err := skaidb.SetSearchWait(ctx, conn, true); err != nil { return err }
+_, err = conn.ExecContext(ctx, "INSERT INTO notes (id, body) VALUES (?, ?)", 7, "quarterly report")
+// ... a search on conn now finds note 7
+rows, err := conn.QueryContext(ctx, "SELECT id FROM notes WHERE MATCH(body, 'quarterly')")
+```
+
+It holds for as long as you keep the `*sql.Conn` and is cleared
+(`SET SEARCH WAIT DEFAULT`) before the connection's next borrower gets it;
+through the `*sql.DB` a `SET SEARCH WAIT ON` is over when its statement
+returns, so it is only useful on a `*sql.Conn`. A write whose wait fell
+short fails with `skaidb: cluster error: search wait not met: the write is
+applied, but …`: the write stands, only not yet searchable on enough
+members — run again only a statement that is safe to repeat. A write to a
+table with no search index does not wait.
 
 ### `Subscribe` and `Event`
 
@@ -430,7 +464,7 @@ For the curious, and for anyone using `driver` types directly:
 | `driver.Connector`, `io.Closer` | `*Connector`: one dial per pooled connection, to the member the balancing policy picks; `db.Driver()` returns the registered driver; `db.Close()` closes it |
 | `driver.Conn` | `Prepare`, `Close`; `Begin` returns an error — `*sql.Tx` is not wired, [transactions](#transactions) go through `Transaction`. Also implements this package's `BatchExecer` (via `(*sql.Conn).Raw`) |
 | `driver.Validator` | retires connections broken mid-statement, connections to a member that left the rotation, and connections that come back with a transaction open, before the pool reuses them |
-| `driver.SessionResetter` | before the pool hands an idle connection out: turns down one whose member left the rotation, or that the server closed while it sat idle, so `database/sql` closes it and uses another; and puts back what the connection's last borrower changed — the pool's database, a scan budget, a consistency override |
+| `driver.SessionResetter` | before the pool hands an idle connection out: turns down one whose member left the rotation, or that the server closed while it sat idle, so `database/sql` closes it and uses another; and puts back what the connection's last borrower changed — the pool's database, a scan budget, a search wait, a consistency override |
 | `driver.NamedValueChecker` | accepts any Go value so slices and maps can reach the typed path |
 | `driver.QueryerContext`, `driver.ExecerContext` | the main statement path |
 | `driver.Stmt`, `driver.StmtQueryContext`, `driver.StmtExecContext` | `*sql.Stmt` goes through the same server-prepared, typed path as `db.Exec` with arguments |
@@ -921,11 +955,13 @@ apply (`SetMaxOpenConns`, `SetMaxIdleConns`, `SetConnMaxLifetime`,
   connection that cannot be taken back is closed instead). Sent through
   the `*sql.DB`, a `USE` is over when the statement returns. So a database
   is chosen in the DSN, or on a `*sql.Conn` for as long as it is held;
-- session settings sent as statements, `SET CONSISTENCY …` and
-  `SET SCAN BUDGET …`: like a `USE`, they hold on a `*sql.Conn` for as
-  long as you keep it, and are cleared (`SET SCAN BUDGET DEFAULT`,
-  `SET CONSISTENCY DEFAULT`) before the connection's next borrower gets
-  it; sent through the `*sql.DB` they are over when the statement returns.
+- session settings sent as statements, `SET CONSISTENCY …`,
+  `SET SCAN BUDGET …` and `SET SEARCH WAIT ON` (or
+  [`SetSearchWait`](#setsearchwait)): like a `USE`, they hold on a
+  `*sql.Conn` for as long as you keep it, and are cleared, in this order
+  and only those the borrower left set (`SET SCAN BUDGET DEFAULT`,
+  `SET SEARCH WAIT DEFAULT`, `SET CONSISTENCY DEFAULT`), before the
+  connection's next borrower gets it; sent through the `*sql.DB` they are over when the statement returns.
   A connection whose settings cannot be cleared — a server before 0.349
   has no `SET CONSISTENCY DEFAULT` — is closed instead;
 - the prepared-statement cache (by text, up to 240 entries);

@@ -119,7 +119,7 @@ DDL runs at quorum on the server regardless of the requested level.
 
 `SET CONSISTENCY <level>` sent as a statement is something else: an
 override on one session, whatever level its requests carry. Like a `USE`
-and like `SET SCAN BUDGET …`, it lasts for the `*sql.Conn` it was sent on;
+and like `SET SCAN BUDGET …` and `SET SEARCH WAIT ON`, it lasts for the `*sql.Conn` it was sent on;
 see [database-sql.md](database-sql.md#conn).
 
 ## TLS

@@ -37,10 +37,11 @@ import (
 //
 // It keeps each connection's session too, as the server does — the database
 // a USE entered ("default" to begin with), a SET CONSISTENCY override, a SET
-// SCAN BUDGET, an open transaction — and what it was when each statement
+// SCAN BUDGET, a SET SEARCH WAIT ON, an open transaction — and what it was when each statement
 // arrived (ranIn). A SELECT under a scan budget is refused, as a scan is on
 // the server; refuseDefault refuses SET CONSISTENCY DEFAULT, as a server
-// before 0.349 does, and a statement that ends in "-- refused" is refused
+// before 0.349 does, refuseSearchWait refuses every SET SEARCH WAIT, and a
+// statement that ends in "-- refused" is refused
 // whatever it is.
 type fakeMember struct {
 	name      string
@@ -56,7 +57,8 @@ type fakeMember struct {
 	refuseUse atomic.Bool
 	listings  atomic.Int64 // SHOW ENDPOINTS asked
 
-	refuseDefault atomic.Bool
+	refuseDefault    atomic.Bool
+	refuseSearchWait atomic.Bool
 
 	mu      sync.Mutex
 	listing func() []listedEndpoint
@@ -70,6 +72,7 @@ type fakeSession struct {
 	database    string
 	consistency string // the SET CONSISTENCY override; "" for none
 	scanBudget  bool
+	searchWait  bool
 	transaction bool
 }
 
@@ -89,6 +92,8 @@ func (f *fakeSession) apply(text string) {
 		}
 	case len(up) >= 4 && up[0] == "SET" && up[1] == "SCAN" && up[2] == "BUDGET":
 		f.scanBudget = up[3] != "DEFAULT"
+	case len(up) >= 4 && up[0] == "SET" && up[1] == "SEARCH" && up[2] == "WAIT":
+		f.searchWait = up[3] == "ON"
 	case len(up) >= 1 && up[0] == "BEGIN":
 		f.transaction = true
 	case len(up) >= 1 && (up[0] == "COMMIT" || up[0] == "ROLLBACK"):
@@ -231,6 +236,8 @@ func (m *fakeMember) serve(conn int, s net.Conn) {
 			resp = appendStr([]byte{3}, "database does not exist")
 		case strings.HasSuffix(text, "-- refused"):
 			resp = appendStr([]byte{3}, "parse error: refused")
+		case strings.HasPrefix(text, "SET SEARCH WAIT") && m.refuseSearchWait.Load():
+			resp = appendStr([]byte{3}, "SET SEARCH WAIT needs a driver connection (a stateless request asks for it per request)")
 		case text == "SET CONSISTENCY DEFAULT" && m.refuseDefault.Load():
 			resp = appendStr([]byte{3}, "parse error: SET CONSISTENCY takes ONE, QUORUM, or ALL")
 		case strings.HasPrefix(text, "SELECT") && session.scanBudget:

@@ -1,9 +1,10 @@
 package skaidb
 
 // What a borrower leaves on a pooled connection besides a USE: a consistency
-// override, a scan budget, an open transaction. The pool hands every
-// borrower a connection in its own state — the pool's database, no override,
-// no budget, no transaction — whoever had it before.
+// override, a scan budget, a search wait, an open transaction. The pool
+// hands every borrower a connection in its own state — the pool's database,
+// no override, no budget, no search wait, no transaction — whoever had it
+// before.
 
 import (
 	"context"
@@ -19,6 +20,8 @@ const (
 	setConsistency   = "SET CONSISTENCY ALL"
 	clearBudget      = "SET SCAN BUDGET DEFAULT"
 	clearConsistency = "SET CONSISTENCY DEFAULT"
+	setSearchWait    = "SET SEARCH WAIT ON"
+	clearSearchWait  = "SET SEARCH WAIT DEFAULT"
 )
 
 // exec1 runs each statement on q, in order.
@@ -34,13 +37,15 @@ func exec1(t *testing.T, q interface {
 }
 
 // One connection, two borrowers. The first enters another database, limits
-// its scans to one row and asks for consistency ALL, then gives the
-// connection back. The second gets the pool's connection, not the first
-// borrower's: its statement runs in the pool's database, is not refused for
-// a scan budget it never set, and reads at the level its own request
-// carries. The driver put the connection back — USE, SET SCAN BUDGET
-// DEFAULT, SET CONSISTENCY DEFAULT — before the second borrower's first
-// statement, and only then: afterwards there is nothing left to put back.
+// its scans to one row, makes its writes wait until they are searchable and
+// asks for consistency ALL, then gives the connection back. The second gets
+// the pool's connection, not the first borrower's: its statement runs in the
+// pool's database, is not refused for a scan budget it never set, does not
+// wait for a search index, and reads at the level its own request carries.
+// The driver put the connection back — USE, SET SCAN BUDGET DEFAULT, SET
+// SEARCH WAIT DEFAULT, SET CONSISTENCY DEFAULT, in that order — before the
+// second borrower's first statement, and only then: afterwards there is
+// nothing left to put back.
 func TestABorrowerLeavesNoSessionStateForTheNext(t *testing.T) {
 	ctx := context.Background()
 	for _, pool := range []struct{ name, dsnDatabase, home string }{
@@ -55,13 +60,13 @@ func TestABorrowerLeavesNoSessionStateForTheNext(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			exec1(t, conn, "USE other", setBudget, setConsistency)
+			exec1(t, conn, "USE other", setBudget, setSearchWait, setConsistency)
 			// For as long as the borrower holds it, the connection is as it
 			// left it.
 			if _, err := conn.ExecContext(ctx, addNote); err != nil {
 				t.Fatal(err)
 			}
-			if got, want := m.ranIn(t, addNote), (fakeSession{database: "other", consistency: "ALL", scanBudget: true}); got != want {
+			if got, want := m.ranIn(t, addNote), (fakeSession{database: "other", consistency: "ALL", scanBudget: true, searchWait: true}); got != want {
 				t.Errorf("the borrower's own statement ran in %+v, want %+v", got, want)
 			}
 			conn.Close()
@@ -76,8 +81,8 @@ func TestABorrowerLeavesNoSessionStateForTheNext(t *testing.T) {
 				first = []string{useSQL(pool.dsnDatabase)}
 			}
 			wantMemberReceived(t, m, append(first,
-				"USE other", setBudget, setConsistency, addNote,
-				useSQL(pool.home), clearBudget, clearConsistency,
+				"USE other", setBudget, setSearchWait, setConsistency, addNote,
+				useSQL(pool.home), clearBudget, clearSearchWait, clearConsistency,
 				countNotes, countNotes))
 		})
 	}
@@ -90,12 +95,13 @@ func TestABorrowerLeavesNoSessionStateForTheNext(t *testing.T) {
 func TestASettingSentThroughTheDBDoesNotOutliveItsStatement(t *testing.T) {
 	m := fakeMembers(t, "a")[0]
 	db := memberDB(t, m, "")
-	exec1(t, db, setBudget, setConsistency)
+	exec1(t, db, setBudget, setSearchWait, setConsistency)
 	count1(t, db)
 	if got, want := m.ranIn(t, countNotes), (fakeSession{database: "default"}); got != want {
 		t.Errorf("the statement ran in %+v, want %+v", got, want)
 	}
-	wantMemberReceived(t, m, []string{setBudget, clearBudget, setConsistency, clearConsistency, countNotes})
+	wantMemberReceived(t, m, []string{setBudget, clearBudget, setSearchWait, clearSearchWait,
+		setConsistency, clearConsistency, countNotes})
 }
 
 // Only what the borrower changed is put back, so a borrower that changed
@@ -116,10 +122,21 @@ func TestOnlyWhatABorrowerChangedIsPutBack(t *testing.T) {
 		{"a consistency override it cleared itself", []string{setConsistency, clearConsistency + ";"}, nil},
 		{"settings changed twice", []string{setBudget, "SET SCAN BUDGET ROWS 5", setConsistency, "SET CONSISTENCY ONE"},
 			[]string{clearBudget, clearConsistency}},
-		{"settings the server refused", []string{"SET SCAN BUDGET ROWS 0 -- refused", "SET CONSISTENCY SOME -- refused"}, nil},
+		{"a search wait", []string{setSearchWait}, []string{clearSearchWait}},
+		{"a search wait it turned off itself", []string{"set search wait on;", "SET SEARCH WAIT OFF"}, nil},
+		{"a search wait it cleared itself", []string{setSearchWait, clearSearchWait}, nil},
+		{"a search wait turned off, never on", []string{"SET SEARCH WAIT OFF"}, nil},
+		{"a search wait turned on twice", []string{setSearchWait, "SET SEARCH WAIT ON -- again"}, []string{clearSearchWait}},
+		{"every setting", []string{setConsistency, setSearchWait, setBudget},
+			[]string{clearBudget, clearSearchWait, clearConsistency}},
+		{"settings the server refused", []string{"SET SCAN BUDGET ROWS 0 -- refused", "SET CONSISTENCY SOME -- refused",
+			"SET SEARCH WAIT ON -- refused"}, nil},
 		{"a budget with a comment and odd spacing", []string{"SET -- for the export\n\tSCAN\u00a0BUDGET ROWS 10 -- rows"}, []string{clearBudget}},
-		{"quoted words, as the server takes them", []string{`SET "scan" "budget" ROWS 1`, `SET "Consistency" ALL`},
-			[]string{clearBudget, clearConsistency}},
+		{"quoted words, as the server takes them", []string{`SET "scan" "budget" ROWS 1`, `SET "Consistency" ALL`,
+			`SET "search" "wait" "on"`},
+			[]string{clearBudget, clearSearchWait, clearConsistency}},
+		{"a search wait with a comment and odd spacing", []string{"SET\tSEARCH -- for the indexer\n WAIT\u00a0on ;"},
+			[]string{clearSearchWait}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := fakeMembers(t, "a")[0]
@@ -139,6 +156,80 @@ func TestOnlyWhatABorrowerChangedIsPutBack(t *testing.T) {
 	}
 }
 
+// SetSearchWait sends SET SEARCH WAIT ON or SET SEARCH WAIT DEFAULT on the
+// *sql.Conn, and it and the statement sent by hand are one setting: the
+// writes behind SetSearchWait(true) run with the wait on, a SET SEARCH WAIT
+// OFF sent by hand ends it, SetSearchWait(false) ends one a statement
+// began, and a wait still on when the connection goes back is cleared with
+// one SET SEARCH WAIT DEFAULT — none when it was off already.
+func TestSetSearchWait(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name     string
+		borrow   func(t *testing.T, conn *sql.Conn)
+		sent     []string
+		waitedOn bool // addNote ran with the wait on
+		putBack  []string
+	}{
+		{"on", func(t *testing.T, conn *sql.Conn) {
+			if err := SetSearchWait(ctx, conn, true); err != nil {
+				t.Fatal(err)
+			}
+			exec1(t, conn, addNote)
+		}, []string{setSearchWait, addNote}, true, []string{clearSearchWait}},
+		{"on, then off by hand", func(t *testing.T, conn *sql.Conn) {
+			if err := SetSearchWait(ctx, conn, true); err != nil {
+				t.Fatal(err)
+			}
+			exec1(t, conn, "SET SEARCH WAIT OFF", addNote)
+		}, []string{setSearchWait, "SET SEARCH WAIT OFF", addNote}, false, nil},
+		{"on by hand, then off", func(t *testing.T, conn *sql.Conn) {
+			exec1(t, conn, "set search wait on")
+			if err := SetSearchWait(ctx, conn, false); err != nil {
+				t.Fatal(err)
+			}
+			exec1(t, conn, addNote)
+		}, []string{"set search wait on", clearSearchWait, addNote}, false, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := fakeMembers(t, "a")[0]
+			db := memberDB(t, m, "")
+			db.SetMaxOpenConns(1)
+			conn, err := db.Conn(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.borrow(t, conn)
+			if got := m.ranIn(t, addNote).searchWait; got != tc.waitedOn {
+				t.Errorf("the write ran with the search wait on: %v, want %v", got, tc.waitedOn)
+			}
+			conn.Close()
+			count1(t, db)
+			if got, want := m.ranIn(t, countNotes), (fakeSession{database: "default"}); got != want {
+				t.Errorf("the next borrower's statement ran in %+v, want %+v", got, want)
+			}
+			want := append(append(append([]string{}, tc.sent...), tc.putBack...), countNotes)
+			wantMemberReceived(t, m, want)
+		})
+	}
+	t.Run("refused", func(t *testing.T) {
+		m := fakeMembers(t, "a")[0]
+		m.refuseSearchWait.Store(true)
+		db := memberDB(t, m, "")
+		conn, err := db.Conn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := SetSearchWait(ctx, conn, true); err == nil || !strings.Contains(err.Error(), "needs a driver connection") {
+			t.Fatalf("SetSearchWait on a server that refuses it: err = %v, want the refusal", err)
+		}
+		conn.Close()
+		exec1(t, db, addNote)
+		// Refused, so not noted: nothing to put back.
+		wantMemberReceived(t, m, []string{setSearchWait, addNote})
+	})
+}
+
 // A connection that cannot be put back is not handed out. A server before
 // 0.349 has no SET CONSISTENCY DEFAULT and refuses it; the connection that
 // carries a borrower's override is then closed, and the next borrower's
@@ -152,14 +243,14 @@ func TestAConnectionWhoseSettingsCannotBeClearedIsDropped(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	exec1(t, conn, setBudget, setConsistency)
+	exec1(t, conn, setBudget, setSearchWait, setConsistency)
 	conn.Close()
 	count1(t, db)
 	if got, want := m.ranIn(t, countNotes), (fakeSession{database: "default"}); got != want {
 		t.Errorf("the statement ran in %+v, want %+v", got, want)
 	}
 	wantMemberReceived(t, m,
-		[]string{setBudget, setConsistency, clearBudget, clearConsistency},
+		[]string{setBudget, setSearchWait, setConsistency, clearBudget, clearSearchWait, clearConsistency},
 		[]string{countNotes})
 	if s := db.Stats(); s.OpenConnections != 1 {
 		t.Errorf("%d connections open, want the new one alone", s.OpenConnections)
@@ -305,8 +396,8 @@ func TestAnEndedTransactionLeavesItsConnectionInThePool(t *testing.T) {
 // database/sql never puts another connection under a *sql.Conn, and the
 // driver never re-dials one. So when the connection is lost — while it sat
 // idle, as after a restart — the next statement fails. It is not run on a
-// new session, where the scan budget and the consistency its owner set
-// would be silently gone. A *sql.Conn taken afterwards is a pool connection
+// new session, where the scan budget, the search wait and the consistency
+// its owner set would be silently gone. A *sql.Conn taken afterwards is a pool connection
 // like any other: nothing of the lost one is sent on it.
 func TestAStatementOnALostConnIsNotRunWithoutItsSettings(t *testing.T) {
 	ctx := context.Background()
@@ -321,7 +412,7 @@ func TestAStatementOnALostConnIsNotRunWithoutItsSettings(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer conn.Close()
-			exec1(t, conn, "USE app", setBudget, setConsistency)
+			exec1(t, conn, "USE app", setBudget, setSearchWait, setConsistency)
 			how.close(l, 0)
 			if _, err := conn.ExecContext(ctx, debit); !errors.Is(err, driver.ErrBadConn) {
 				t.Fatalf("the statement on the lost connection: err = %v, want driver.ErrBadConn", err)
@@ -329,14 +420,14 @@ func TestAStatementOnALostConnIsNotRunWithoutItsSettings(t *testing.T) {
 			if _, err := conn.ExecContext(ctx, debit); !errors.Is(err, sql.ErrConnDone) {
 				t.Errorf("the statement after it: err = %v, want sql.ErrConnDone", err)
 			}
-			l.wantReceived([]string{"USE app", setBudget, setConsistency})
+			l.wantReceived([]string{"USE app", setBudget, setSearchWait, setConsistency})
 			next, err := db.Conn(ctx)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer next.Close()
 			exec1(t, next, debit)
-			l.wantReceived([]string{"USE app", setBudget, setConsistency}, []string{debit})
+			l.wantReceived([]string{"USE app", setBudget, setSearchWait, setConsistency}, []string{debit})
 		})
 	}
 }
@@ -413,7 +504,7 @@ func TestAPoolWhoseDatabaseIsGoneHandsOutNoConnection(t *testing.T) {
 // What the driver reads as a session statement, besides USE: a text that is
 // one statement whose first words are SET CONSISTENCY or SET SCAN BUDGET —
 // with DEFAULT behind them it clears the setting, with anything else it
-// sets one; a statement whose first word is BEGIN, which opens a
+// sets one; SET SEARCH WAIT, which ON sets and OFF or DEFAULT clears; a statement whose first word is BEGIN, which opens a
 // transaction; and exactly COMMIT [TRANSACTION] or ROLLBACK [TRANSACTION],
 // which ends one. Words are apart by whatever the server takes for
 // whitespace, `--` comments are skipped, and the words that are names to
@@ -445,6 +536,17 @@ func TestSessionStatement(t *testing.T) {
 		"set scan budget default ;":              scanBudgetCleared,
 		`SET SCAN BUDGET "DEFAULT"`:              scanBudgetCleared,
 		"SET SCAN BUDGET DEFAULT -- back":        scanBudgetCleared,
+		"SET SEARCH WAIT ON":                     searchWaitSet,
+		"set search  wait on;":                   searchWaitSet,
+		"SET\tSEARCH\u00a0WAIT\nON -- indexed":   searchWaitSet,
+		`SET "search" "wait" "ON"`:               searchWaitSet,
+		"SET SEARCH WAIT OFF":                    searchWaitCleared,
+		"SET SEARCH WAIT DEFAULT":                searchWaitCleared,
+		"set search wait default;":               searchWaitCleared,
+		`SET SEARCH WAIT "off"`:                  searchWaitCleared,
+		"SET SEARCH WAIT":                        otherStatement,
+		"SET SEARCH ON":                          otherStatement,
+		"SET SEARCHWAIT ON":                      otherStatement,
 		"BEGIN":                                  transactionBegin,
 		"begin;":                                 transactionBegin,
 		"BEGIN TRANSACTION":                      transactionBegin,

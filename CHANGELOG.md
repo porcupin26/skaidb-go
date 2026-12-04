@@ -4,6 +4,23 @@ All notable changes to the skaidb Go driver. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/) and Go module conventions.
 
+## [Unreleased]
+
+### Added
+- **`SetSearchWait(ctx, conn, on)`** turns the session's search wait on
+  (`SET SEARCH WAIT ON`) or off (`SET SEARCH WAIT DEFAULT`) on a pinned
+  `*sql.Conn`: with it on, the connection's `INSERT`, `UPDATE` and
+  `DELETE` outside a transaction answer once their rows are searchable,
+  so a `MATCH()`/`SEARCH()` behind the write finds them. It and the
+  statement sent by hand are one setting.
+- **A borrower's `SET SEARCH WAIT ON` does not reach the next borrower.**
+  The driver notes a `SET SEARCH WAIT ON` the server accepted (and a
+  `SET SEARCH WAIT OFF` or `DEFAULT` that ends it) like a scan budget, and
+  clears it with `SET SEARCH WAIT DEFAULT` before the connection's next
+  borrower — after the database and the scan budget, before the
+  consistency override. A borrower that turned it on and off again costs
+  no round trip.
+
 ## [1.4.2] — 2026-11-16
 
 ### Fixed

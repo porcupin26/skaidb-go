@@ -2,12 +2,13 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"log"
 	"os"
 
-	_ "github.com/porcupin26/skaidb-go"
+	"github.com/porcupin26/skaidb-go"
 )
 
 func main() {
@@ -43,6 +44,26 @@ func main() {
 		}
 		fmt.Printf("%d  %-10s %d\n", id, name, age)
 	}
+
+	// A search that must see the write before it: on a pinned connection,
+	// with the search wait on, the INSERT answers once its row is
+	// searchable, so the MATCH behind it finds Grace.
+	ctx := context.Background()
+	must(db.Exec("CREATE SEARCH INDEX people_fts ON people (name)"))
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := skaidb.SetSearchWait(ctx, conn, true); err != nil { // SET SEARCH WAIT ON
+		log.Fatal(err)
+	}
+	must(conn.ExecContext(ctx, "INSERT INTO people (id, name, age) VALUES (?, ?, ?)", 4, "Grace", 85))
+	var found int
+	if err := conn.QueryRowContext(ctx, "SELECT id FROM people WHERE MATCH(name, 'grace')").Scan(&found); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("searchable at once: %d\n", found)
+	conn.Close() // the driver clears the search wait before the next borrower
 
 	must(db.Exec("DROP TABLE people"))
 }
