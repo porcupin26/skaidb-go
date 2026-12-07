@@ -6,6 +6,8 @@ All notable changes to the skaidb Go driver. The format follows
 
 ## [Unreleased]
 
+## [1.5.0] — 2026-12-07
+
 ### Added
 - **`SetSearchWait(ctx, conn, on)`** turns the session's search wait on
   (`SET SEARCH WAIT ON`) or off (`SET SEARCH WAIT DEFAULT`) on a pinned
