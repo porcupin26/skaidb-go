@@ -18,7 +18,7 @@ jobs:
       matrix:
         go: ["1.21.x", "1.22.x", "1.23.x", "stable"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-go@v5
         with:
           go-version: ${{ matrix.go }}
@@ -38,7 +38,7 @@ jobs:
     name: conformance vectors match skaidb.org
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: vendored vectors equal the published copy
         run: |
           set -euo pipefail
