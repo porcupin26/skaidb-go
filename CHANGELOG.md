@@ -6,6 +6,21 @@ All notable changes to the skaidb Go driver. The format follows
 
 ## [Unreleased]
 
+## [1.6.0] — 2026-12-31
+
+- On a server's explicit shutdown refusal, reconnect and retry the
+  refused statement once, including a write. Open transactions stay on
+  their original connection. A lost reply gives no such assurance.
+  A refusal while preparing a statement with parameters follows the same rule.
+
+- `not_applied` means the server says it is safe to try again.
+  `under_replicated` means at least one replica accepted the write but
+  too few answered. Repeating a counter update can count it twice.
+  `partial_write` means earlier rows or batch entries may stand.
+
+- `ServerCode(err)` distinguishes uncertain and partial writes, refused reads and constraint failures without changing the server message.
+- A batch error mentioning “unknown opcode” in a row no longer repeats applied rows.
+
 ## [1.5.0] — 2026-12-07
 
 ### Added

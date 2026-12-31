@@ -260,6 +260,9 @@ func TestExecBatchErrorInALaterChunkNamesTheAppliedRows(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "duplicate key") {
 		t.Fatalf("err = %v, want the server's error", err)
 	}
+	if ServerCode(err) != "partial_write" {
+		t.Errorf("later chunk: %s, want partial_write", ServerCode(err))
+	}
 	if n == 0 || n >= 50 || !strings.Contains(err.Error(), fmt.Sprintf("the %d rows before it applied", n)) {
 		t.Errorf("affected = %d, err = %v: want the first chunk's count, named in the error", n, err)
 	}
@@ -366,5 +369,22 @@ func TestUncachedPreparedStatementIsClosed(t *testing.T) {
 		if id := binary.LittleEndian.Uint32(reqs[i][1:]); id != 77 {
 			t.Errorf("OP_CLOSE freed id %d, want 77", id)
 		}
+	}
+}
+
+func TestBatchErrorIsNotAnOldServer(t *testing.T) {
+	c, _ := recordingServer(t, func(req []byte) [][]byte {
+		switch req[0] {
+		case 2:
+			return [][]byte{preparedFrame(9, 2)}
+		case 7:
+			return [][]byte{errorFrame("batch row 1: check violation: unknown opcode (1 rows applied before it)")}
+		case 3:
+			t.Error("repeated an applied row")
+		}
+		return [][]byte{errorFrame("unexpected")}
+	})
+	if _, err := c.ExecBatch(context.Background(), "INSERT INTO t (id, name) VALUES (?, ?)", intRows(3)); err == nil || !strings.Contains(err.Error(), "1 rows applied") {
+		t.Errorf("lost batch error: %v", err)
 	}
 }

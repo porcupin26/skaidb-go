@@ -336,6 +336,8 @@ type preparedStmt struct {
 }
 
 type conn struct {
+	redial      func(context.Context) (driver.Conn, error)
+	settings    [3]string
 	nc          net.Conn
 	consistency byte
 	closed      bool
@@ -363,7 +365,7 @@ type conn struct {
 	// The Connector that dialled this connection and the member it reached
 	// (both nil outside one: drv.Open). Told each round trip's latency and
 	// each transport failure, and asked whether the connection may stay in
-	// the pool. Set before database/sql sees the connection, then fixed.
+	// the pool. Set before database/sql sees the connection, replaced together on a stop refusal.
 	lb     *Connector
 	member *member
 	// Set by the context watcher when the caller cancelled: the I/O error
@@ -478,6 +480,64 @@ func (c *conn) ResetSession(ctx context.Context) error {
 // whose DSN names none.
 const defaultDatabase = "default"
 
+const stop = serverReply("server is stopping (not applied; safe to retry)")
+
+// Only the exact refusal before dispatch is replayable. ErrBadConn would
+// give database/sql control of the retry count and lose pinned sessions.
+// Run outside applyContext so the old cancel watcher has already stopped.
+func retryStop[T any](ctx context.Context, c *conn, run func() (T, error)) (T, error) {
+	pinned := c.inTx
+	result, err := run()
+	if err != stop {
+		return result, err
+	}
+	c.retire()
+	if pinned || c.inTx {
+		return result, err
+	}
+	dialAgain := c.redial
+	if c.lb != nil {
+		c.observeFailure()
+		dialAgain = c.lb.Connect
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if dialAgain == nil || ctx.Err() != nil {
+		return result, err
+	}
+	raw, e := dialAgain(ctx)
+	if e != nil {
+		return result, err
+	}
+	next := raw.(*conn)
+	// Restore the session before replacing the socket. Prepared ids are
+	// connection-local, so every statement must use the new cache.
+	finish := next.applyContext(ctx)
+	if next.database != c.database {
+		_, e = next.exec(useSQL(c.database))
+	}
+	for _, sqlText := range c.settings {
+		if e == nil && sqlText != "" {
+			_, e = next.exec(sqlText)
+		}
+	}
+	if finish(e) != nil || ctx.Err() != nil {
+		next.Close()
+		return result, err
+	}
+	if c.lb != nil {
+		c.lb.released(c.member)
+	}
+	c.nc, c.member, c.prepared = next.nc, next.member, next.prepared
+	c.broken.Store(false)
+	result, err = run()
+	if err == stop {
+		c.retire()
+	}
+	return result, err
+}
+
 // newConn is a connection in the state a session starts in.
 func newConn(nc net.Conn, consistency byte) *conn {
 	return &conn{nc: nc, consistency: consistency, stmtLevel: consistency,
@@ -498,7 +558,7 @@ func useSQL(name string) string {
 // exception: a COMMIT or a ROLLBACK ends the transaction whatever the
 // answer. A COMMIT that is refused — as a conflict, say — has ended its
 // transaction too (PROTOCOL.md §6 rule 6).
-func (c *conn) note(kind sessionKind, database string, ok bool) {
+func (c *conn) note(kind sessionKind, database, sqlText string, ok bool) {
 	if kind == transactionCommit || kind == transactionRollback {
 		c.inTx = false
 		return
@@ -511,16 +571,22 @@ func (c *conn) note(kind sessionKind, database string, ok bool) {
 		c.database = database
 	case consistencySet:
 		c.consistencyOverride = true
+		c.settings[0] = sqlText
 	case consistencyCleared:
 		c.consistencyOverride = false
+		c.settings[0] = ""
 	case scanBudgetSet:
 		c.scanBudget = true
+		c.settings[1] = sqlText
 	case scanBudgetCleared:
 		c.scanBudget = false
+		c.settings[1] = ""
 	case searchWaitSet:
 		c.searchWait = true
+		c.settings[2] = sqlText
 	case searchWaitCleared:
 		c.searchWait = false
+		c.settings[2] = ""
 	case transactionBegin:
 		c.inTx = true
 	}
@@ -970,6 +1036,7 @@ func dialOneDeadline(cfg config, addr string, deadline time.Time) (*conn, error)
 		nc = tc
 	}
 	c := newConn(nc, cfg.consistency)
+	c.redial = func(context.Context) (driver.Conn, error) { return dial(cfg) }
 	var herr error
 	if cfg.certAuth {
 		herr = c.handshakeCertificate(cfg.user)
@@ -1496,7 +1563,7 @@ func (c *conn) applyContext(ctx context.Context) func(error) error {
 }
 
 func (c *conn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
-	rs, err := c.queryContext(ctx, query, args)
+	rs, err := retryStop(ctx, c, func() (driver.Rows, error) { return c.queryContext(ctx, query, args) })
 	if r, ok := rs.(*rows); ok && err == nil {
 		// database/sql closes every result set it is handed, once.
 		r.owner = c
@@ -1576,6 +1643,10 @@ func (c *conn) preparedRoundtrip(query string, args []driver.NamedValue) (*reade
 }
 
 func (c *conn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	return retryStop(ctx, c, func() (driver.Result, error) { return c.execContext(ctx, query, args) })
+}
+
+func (c *conn) execContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	lvl, err := c.consistencyFor(ctx)
 	if err != nil {
 		return nil, err
@@ -1771,10 +1842,9 @@ func (c *conn) prepareServer(sqlText string) (uint32, int, bool, error) {
 		return id, n, false, nil
 	case 3: // Error
 		msg := r.text()
-		if strings.HasPrefix(msg, preparedTableFull) {
-			// Not a statement the server will not prepare: one it has no
-			// room for. That is the statement's error. Bound as text it
-			// would run with other types than the caller's arguments have.
+		if msg == string(stop) || strings.HasPrefix(msg, preparedTableFull) {
+			// Shutdown and capacity refusals must reach the caller.
+			// Neither permits fallback to a text query.
 			return 0, 0, false, serverError(msg)
 		}
 		return 0, 0, false, fmt.Errorf("%w: %s", errUnpreparable, msg)
@@ -1876,7 +1946,7 @@ func (c *conn) query(sqlText string) (driver.Rows, error) {
 		return &rows{cols: []string{}}, nil
 	}
 	rs, err := c.readRows(r)
-	c.note(kind, database, err == nil)
+	c.note(kind, database, sqlText, err == nil)
 	return rs, err
 }
 
@@ -2001,7 +2071,7 @@ func (c *conn) exec(sqlText string) (driver.Result, error) {
 		return result{}, nil
 	}
 	res, err := c.readResult(r)
-	c.note(kind, database, err == nil)
+	c.note(kind, database, sqlText, err == nil)
 	return res, err
 }
 
@@ -2147,7 +2217,7 @@ func (c *conn) streamQuery(sqlText string, args []driver.NamedValue) (driver.Row
 	case 1, 2: // Mutation / Ddl through a streaming call
 		if len(args) == 0 {
 			kind, database := sessionStatement(sqlText)
-			c.note(kind, database, true)
+			c.note(kind, database, sqlText, true)
 		}
 		return &rows{cols: []string{}, done: true}, nil
 	case 3:
@@ -2167,7 +2237,7 @@ func (c *conn) streamQuery(sqlText string, args []driver.NamedValue) (driver.Row
 		}
 		if len(args) == 0 {
 			kind, database := sessionStatement(sqlText)
-			c.note(kind, database, false)
+			c.note(kind, database, sqlText, false)
 		}
 		return nil, serverError(msg)
 	}

@@ -49,7 +49,75 @@ func serverError(msg string) error {
 	if strings.HasPrefix(msg, conflictPrefix) {
 		return &conflictError{text: "skaidb: " + msg}
 	}
-	return fmt.Errorf("skaidb: %s", msg)
+	return serverReply(msg)
+}
+
+type serverReply string
+
+func (e serverReply) Error() string { return "skaidb: " + string(e) }
+
+// ServerCode classifies a server reply, returning "" for unrecognized errors.
+// A code alone never authorizes replaying a write.
+func ServerCode(err error) string {
+	var partial *partialBatch
+	if errors.As(err, &partial) {
+		return "partial_write"
+	}
+	if errors.Is(err, ErrTransactionConflict) {
+		return "transaction_conflict"
+	}
+	var reply serverReply
+	if !errors.As(err, &reply) {
+		return ""
+	}
+	msg := string(reply)
+	if strings.HasPrefix(msg, "batch row ") && strings.HasSuffix(msg, " rows applied before it)") {
+		if !strings.HasSuffix(msg, " (0 rows applied before it)") {
+			return "partial_write"
+		}
+		_, msg, _ = strings.Cut(msg, ": ")
+	}
+	if strings.Contains(msg, "; rows of this statement that were written before that and stay: ") || strings.Contains(msg, "statement had already written part of its rows") {
+		return "partial_write"
+	}
+	msg = strings.TrimPrefix(msg, "cluster error: ")
+	switch {
+	case strings.HasPrefix(msg, "CAS outcome unknown:"),
+		strings.HasPrefix(msg, "COMMIT outcome unknown:"),
+		strings.HasPrefix(msg, "write outcome unknown:"),
+		strings.HasPrefix(msg, "write quorum not met: 0/"):
+		return "outcome_unknown"
+	case strings.HasPrefix(msg, "CAS partial outcome:"):
+		return "partial_write"
+	case strings.HasPrefix(msg, "CAS applied;"),
+		strings.HasPrefix(msg, "search wait not met: the write is applied"):
+		return "applied"
+	case strings.HasPrefix(msg, "write quorum not met:"):
+		return "under_replicated"
+	case strings.Contains(msg, "not applied; safe to retry"),
+		strings.HasPrefix(msg, "COMMIT ") && strings.Contains(msg, "nothing was applied"):
+		return "not_applied"
+	case strings.HasPrefix(msg, "read quorum not met:"),
+		strings.HasPrefix(msg, "search incomplete:"),
+		strings.HasPrefix(msg, "the members do not have the same rows for this search yet"):
+		return "read_quorum"
+	case strings.HasPrefix(msg, "the search index is behind"):
+		return "search_index_behind"
+	case strings.HasPrefix(msg, "resource limit: scan budget exceeded"),
+		strings.HasPrefix(msg, "scan budget exceeded"):
+		return "scan_budget"
+	case strings.HasPrefix(msg, "unique violation:"):
+		return "duplicate_key"
+	case strings.HasPrefix(msg, "check violation:"):
+		return "check_violation"
+	case strings.HasPrefix(msg, "unsupported: search index '") &&
+		strings.HasSuffix(msg, "' is not served yet: this member is confirming at start-up whether it is resyncing — retry shortly"):
+		return "not_ready"
+	case strings.HasPrefix(msg, "resyncing:"),
+		strings.HasPrefix(msg, "not ready:"):
+		return "not_ready"
+	}
+	return ""
 }
 
 // TxOption adjusts Transaction and TransactionConn: TxAttempts, TxBegin.

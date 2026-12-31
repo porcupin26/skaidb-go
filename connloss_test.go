@@ -38,6 +38,7 @@ type lossy struct {
 	// The connection whose next OP_PREPARE is answered with a closed socket;
 	// -1 for none.
 	dropPrepare atomic.Int64
+	stopPrepare atomic.Bool
 	// Executes that named a statement id the connection never issued.
 	unknownIDs atomic.Int64
 
@@ -125,6 +126,10 @@ func (l *lossy) serve(n int, s net.Conn) {
 		case 1, 5: // OP_QUERY, OP_QUERY_STREAM
 			text = string(req[6:])
 		case 2: // OP_PREPARE
+			if l.stopPrepare.Swap(false) {
+				_, _ = s.Write(errorFrame("server is stopping (not applied; safe to retry)"))
+				return
+			}
 			if l.dropPrepare.CompareAndSwap(int64(n), -1) {
 				return
 			}
@@ -258,6 +263,7 @@ func (l *lossy) Connect(context.Context) (driver.Conn, error) {
 	m := &mortal{Conn: nc}
 	m.left.Store(-1)
 	c := newConn(m, consistencyQuorum)
+	c.redial = l.Connect
 	l.mu.Lock()
 	l.clients = append(l.clients, c)
 	l.mu.Unlock()
@@ -1274,4 +1280,70 @@ func TestACommitThatCannotBeWrittenWithRowsOpenWasNotCommitted(t *testing.T) {
 		t.Fatalf("err = %v, want the lost connection reported, COMMIT not sent", err)
 	}
 	l.wantReceived([]string{"BEGIN", list})
+}
+
+func TestStopRefusal(t *testing.T) {
+	const stop = "server is stopping (not applied; safe to retry)"
+	const sqlText = "UPDATE t SET v=v+1"
+	for _, twice := range []bool{false, true} {
+		l, db := lossyServer(t, func(i int, _ string) []byte {
+			if i == 0 || twice {
+				return errorFrame(stop)
+			}
+			return nil
+		})
+		_, err := db.Exec(sqlText)
+		if (twice && ServerCode(err) != "not_applied") || (!twice && err != nil) {
+			t.Fatalf("twice=%t: %v", twice, err)
+		}
+		l.wantReceived([]string{sqlText}, []string{sqlText})
+	}
+}
+
+func TestStopOnPinnedSession(t *testing.T) {
+	const stop = "server is stopping (not applied; safe to retry)"
+	const write = "INSERT INTO t(id) VALUES (?)"
+	ctx := context.Background()
+	l, db := lossyServer(t, func(i int, s string) []byte {
+		if (i == 0 && s == write) || s == "COMMIT" {
+			return errorFrame(stop)
+		}
+		return nil
+	})
+	cn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cn.Close()
+	for _, s := range []string{"USE app", "SET CONSISTENCY ALL"} {
+		if _, err = cn.ExecContext(ctx, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err = cn.ExecContext(ctx, write, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = cn.ExecContext(ctx, "BEGIN"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = cn.ExecContext(ctx, "COMMIT"); ServerCode(err) != "not_applied" {
+		t.Fatal(err)
+	}
+	l.wantReceived([]string{"USE app", "SET CONSISTENCY ALL", write}, []string{`USE "app"`, "SET CONSISTENCY ALL", write, "BEGIN", "COMMIT"})
+}
+
+func TestStoppingDuringPrepare(t *testing.T) {
+	l, db := lossyServer(t, nil)
+	l.stopPrepare.Store(true)
+	ctx := context.Background()
+	cn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cn.Close()
+	const write = "INSERT INTO t(id) VALUES (?)"
+	if _, err = cn.ExecContext(ctx, write, 1); err != nil {
+		t.Fatal(err)
+	}
+	l.wantReceived(nil, []string{write})
 }

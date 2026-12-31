@@ -94,6 +94,11 @@ const batchHeaderLen = 1 + 1 + 4 + 4
 
 // ExecBatch implements BatchExecer.
 func (c *conn) ExecBatch(ctx context.Context, query string, rows [][]any) (int64, error) {
+	// Later chunks and row-loop errors are wrapped, never a bare refusal.
+	return retryStop(ctx, c, func() (int64, error) { return c.batchContext(ctx, query, rows) })
+}
+
+func (c *conn) batchContext(ctx context.Context, query string, rows [][]any) (int64, error) {
 	lvl, err := c.consistencyFor(ctx)
 	if err != nil {
 		return 0, err
@@ -185,6 +190,12 @@ func (c *conn) execBatch(query string, rows [][]any) (int64, error) {
 	return total, err
 }
 
+// Preserve the original error for errors.Is/As, but classify the batch
+// as a whole when the driver already completed an earlier chunk.
+type partialBatch struct{ error }
+
+func (e *partialBatch) Unwrap() error { return e.error }
+
 // errNoBatch marks a server too old to know OP_EXECUTE_BATCH.
 var errNoBatch = errors.New("skaidb: server does not support batches")
 
@@ -220,11 +231,13 @@ func (c *conn) sendBatchChunk(req []byte, start int) (int64, bool, error) {
 		return 0, false, nil
 	case 3:
 		msg := r.text()
-		if start == 0 && strings.Contains(msg, "unknown opcode") {
+		if start == 0 && (strings.HasPrefix(msg, "unknown opcode") ||
+			strings.HasPrefix(msg, "protocol error: unknown opcode") ||
+			strings.HasPrefix(msg, "protocol error: malformed message: unknown opcode")) {
 			return 0, true, nil
 		}
 		if start > 0 {
-			return 0, false, fmt.Errorf("%w (row numbers count from batch row %d; the %d rows before it applied)", serverError(msg), start, start)
+			return 0, false, &partialBatch{fmt.Errorf("%w (row numbers count from batch row %d; the %d rows before it applied)", serverError(msg), start, start)}
 		}
 		return 0, false, serverError(msg)
 	default:
@@ -244,6 +257,9 @@ func (c *conn) execBatchLoop(query string, rows [][]any, id *uint32) (int64, err
 				// Nothing of THIS row was sent, but the rows before it
 				// applied: a retry of the whole batch must not happen.
 				err = fmt.Errorf("skaidb: connection lost before batch row %d was sent (the %d rows before it applied)", i, i)
+			}
+			if i > 0 {
+				err = &partialBatch{err}
 			}
 			return total, fmt.Errorf("skaidb: batch row %d: %w", i, err)
 		}
